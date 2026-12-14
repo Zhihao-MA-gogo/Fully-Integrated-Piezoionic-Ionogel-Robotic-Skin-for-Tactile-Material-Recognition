@@ -10,7 +10,7 @@ module top_daq (
     input  wire        ad7606_frstdata,
     input  wire [15:0] ad7606_data,
 
-    // Eight TMUX6208 devices share these four control lines
+    // Eight TMUX devices share these four control lines
     output wire        mux_a0,
     output wire        mux_a1,
     output wire        mux_a2,
