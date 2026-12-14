@@ -15,7 +15,7 @@ from palm_data import DataError, MappingRequired, load_csv, demo_recording, acti
 from palm_plot import PlotOptions, global_peak, make_frame_figure, export_frames
 
 
-class PaperViewer(tk.Tk):
+class PalmDataViewer(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title('Palm ΔV Studio · Figure Viewer')
@@ -442,7 +442,7 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description='Offline palm ΔV figure studio')
     parser.add_argument('csv',nargs='?'); parser.add_argument('--demo',action='store_true')
     args=parser.parse_args()
-    app=PaperViewer()
+    app=PalmDataViewer()
     if args.csv:
         app.after(100,lambda:app.open_file(args.csv))
     elif args.demo:

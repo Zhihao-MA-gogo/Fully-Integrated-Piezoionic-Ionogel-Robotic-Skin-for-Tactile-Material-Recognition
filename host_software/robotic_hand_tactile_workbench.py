@@ -14,24 +14,29 @@ ROOT=Path(__file__).resolve().parent
 os.environ.setdefault('MPLCONFIGDIR',str(ROOT/'.mplconfig'))
 import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-from palm_paper_viewer import PaperViewer
+from palm_data_viewer import PalmDataViewer
 from palm_data import load_csv, recommend_frames
 from palm_plot import make_frame_figure, make_contact_sheet, PlotOptions, global_peak
-from experiment_core import ExperimentEngine, SensorConfig, Stage, default_plan, default_human_plan, validate_plan, atomic_json, now_ns, save_review
+from experiment_core import ExperimentEngine, SensorConfig, Stage, default_plan, default_robot_hand_no_fb_plan, validate_plan, atomic_json, now_ns, save_review
 
 KIND_LABELS={'prepare':'Open / prepare','baseline':'Unloaded baseline','place':'Wait for object placement','move':'Grasp / adjust','hold':'Hold','release':'Release','recover':'Record recovery'}
 BALLS={'Unlabeled':'','Baseball':'baseball','Tennis ball':'tennis_ball','Soft sponge ball':'soft_sponge_ball','Silicone ball':'silicone_ball'}
 QUALITY={'Pending review':'pending','Accepted':'accepted','Needs review':'flagged','Excluded (raw data retained)':'excluded'}
-HUMAN_CUES={'prepare':'Open the palm and prepare to start.','baseline':'Keep the palm unloaded and still; do not touch the object or press the sensors.',
+ROBOT_HAND_NO_FB_CUES={'prepare':'Open the palm and prepare to start.','baseline':'Keep the palm unloaded and still; do not touch the object or press the sensors.',
             'place':'Place the object in the palm without tightening the grasp yet.','move':'Follow the stage prompt to grasp, tighten, or relax.',
             'hold':'Maintain the current grasp.','release':'Open the palm and remove the object.','recover':'Keep the palm unloaded and still while the signal recovers.'}
 
 
+def saved_acquisition_mode(data):
+    mode=data.get('acquisition_mode','robot')
+    return 'robot_hand_no_fb' if mode=='human' else mode
+
+
 class AcquisitionTab(ttk.Frame):
-    def __init__(self,parent,app,human=False):
+    def __init__(self,parent,app,robot_hand_no_fb=False):
         super().__init__(parent,padding=10); self.app=app; self.engine=app.engine
-        self.human=human; self.mode='human' if human else 'robot'
-        self.plan=default_human_plan() if human else default_plan(); self.selected=0; self.release_pending=False
+        self.robot_hand_no_fb=robot_hand_no_fb; self.mode='robot_hand_no_fb' if robot_hand_no_fb else 'robot'
+        self.plan=default_robot_hand_no_fb_plan() if robot_hand_no_fb else default_plan(); self.selected=0; self.release_pending=False
         self.simulate=tk.BooleanVar(value=True); self.sensor_port=tk.StringVar(); self.hand_port=tk.StringVar()
         self.full_scale=tk.StringVar(value='5'); self.filter_frames=tk.StringVar(value='1'); self.invert=tk.BooleanVar(value=False)
         self.sensor_status=tk.StringVar(value='Sensor disconnected'); self.hand_status=tk.StringVar(value='Hand disconnected')
@@ -42,7 +47,7 @@ class AcquisitionTab(ttk.Frame):
         self.stage_name=tk.StringVar(); self.stage_kind=tk.StringVar(); self.target=tk.DoubleVar(value=0)
         self.duration=tk.DoubleVar(value=1); self.hold=tk.DoubleVar(value=0); self.total=tk.StringVar()
         self.sound=tk.BooleanVar(value=True)
-        if human:
+        if robot_hand_no_fb:
             # Both tabs share one connection owner and one recording directory.
             for name in ('simulate','sensor_port','hand_port','full_scale','filter_frames','invert',
                          'sensor_status','hand_status','session','installation','output'):
@@ -58,11 +63,11 @@ class AcquisitionTab(ttk.Frame):
             self.phase_text.set(str(exc)); messagebox.showerror('Operation incomplete',str(exc),parent=self)
 
     def _build(self):
-        devices=ttk.LabelFrame(self,text='Sensor connection (shared with the robot acquisition tab)' if self.human else 'Device connections',padding=8); devices.pack(fill='x')
+        devices=ttk.LabelFrame(self,text='Sensor connection (shared with the robot acquisition tab)' if self.robot_hand_no_fb else 'Device connections',padding=8); devices.pack(fill='x')
         top=ttk.Frame(devices); top.pack(fill='x')
         self.sim_check=ttk.Checkbutton(top,text='Simulate devices (no hardware ports)',variable=self.simulate)
         self.sim_check.pack(side='left'); ttk.Button(top,text='Refresh ports',command=self.refresh_ports).pack(side='left',padx=8)
-        ttk.Label(top,text='This tab records tactile signals and shows prompts; it sends no hand motion commands.' if self.human else 'Connecting reads the initial position. Motion starts only when acquisition begins.').pack(side='left',padx=8)
+        ttk.Label(top,text='This tab records tactile signals and shows prompts; it sends no hand motion commands.' if self.robot_hand_no_fb else 'Connecting reads the initial position. Motion starts only when acquisition begins.').pack(side='left',padx=8)
         row=ttk.Frame(devices); row.pack(fill='x',pady=4)
         ttk.Label(row,text='Tactile sensor · 1,000,000 baud').pack(side='left')
         self.sensor_combo=ttk.Combobox(row,textvariable=self.sensor_port,width=37); self.sensor_combo.pack(side='left',padx=5)
@@ -80,7 +85,7 @@ class AcquisitionTab(ttk.Frame):
         self.hand_connect=ttk.Button(row,text='Connect hand',command=lambda:self.call(self.connect_hand)); self.hand_connect.pack(side='left')
         ttk.Button(row,text='Disconnect',command=lambda:self.engine.disconnect('hand')).pack(side='left',padx=3)
         ttk.Label(row,textvariable=self.hand_status).pack(side='left',padx=10)
-        if self.human:
+        if self.robot_hand_no_fb:
             row.pack_forget()
 
         area=ttk.Frame(self); area.pack(fill='both',expand=True,pady=8)
@@ -91,7 +96,7 @@ class AcquisitionTab(ttk.Frame):
         for key,label,width in [('name','Stage',120),('kind','Type',140),('target','Closure / %',85),('duration','Move/wait / s',105),('hold','Hold / s',65)]:
             self.tree.heading(key,text=label); self.tree.column(key,width=width,stretch=key=='name')
         self.tree.pack(fill='both',expand=True); self.tree.bind('<<TreeviewSelect>>',self.choose_stage)
-        if self.human:
+        if self.robot_hand_no_fb:
             self.tree.configure(displaycolumns=('name','kind','duration','hold'))
             self.tree.heading('duration',text='Duration / s')
         row=ttk.Frame(editor); row.pack(fill='x',pady=5)
@@ -101,7 +106,7 @@ class AcquisitionTab(ttk.Frame):
         ttk.Entry(row,textvariable=self.stage_name,width=23).pack(side='left')
         ttk.Combobox(row,textvariable=self.stage_kind,values=tuple(KIND_LABELS.values()),width=15,state='readonly').pack(side='left',padx=5)
         sliders=[('Target closure / %',self.target,0,100),('Move or wait / s',self.duration,.2,10),('Additional hold / s',self.hold,0,10)]
-        if self.human:
+        if self.robot_hand_no_fb:
             sliders=[('Perform or wait / s',self.duration,.2,30),('Additional hold / s',self.hold,0,30)]
         for label,var,low,high in sliders:
             row=ttk.Frame(editor); row.pack(fill='x',pady=3)
@@ -113,10 +118,10 @@ class AcquisitionTab(ttk.Frame):
         ttk.Button(row,text='Save plan',command=lambda:self.call(self.save_plan)).pack(side='left',padx=4)
         ttk.Button(row,text='Load plan',command=lambda:self.call(self.load_plan)).pack(side='left')
         ttk.Label(editor,textvariable=self.total).pack(anchor='w',pady=4)
-        note=('Stage names are operator prompts, such as grasp, tighten, or relax.\nStage timestamps mark prompts; review the traces to identify actual contact.' if self.human else
+        note=('Stage names are operator prompts, such as grasp, tighten, or relax.\nStage timestamps mark prompts; review the traces to identify actual contact.' if self.robot_hand_no_fb else
               '0% = open; 75% = tested baseline grasp; 100% = maximum configured closure.\nThe slider controls position, not contact force. First stages: prepare → baseline → placement.')
         ttk.Label(editor,text=note,wraplength=550).pack(anchor='w')
-        if self.human:
+        if self.robot_hand_no_fb:
             ttk.Checkbutton(editor,text='Beep on stage changes',variable=self.sound).pack(anchor='w',pady=5)
 
         live=ttk.LabelFrame(area,text='Live palm ΔV',padding=8); live.grid(row=0,column=1,sticky='nsew')
@@ -132,10 +137,10 @@ class AcquisitionTab(ttk.Frame):
         actions=[('Grasp',lambda:self.engine.manual(75,3)),('Release',self.release),
                             ('Relax',lambda:self.engine.manual(max(0,self.engine.commanded_percent-6.25),.8)),
                             ('Tighten',lambda:self.engine.manual(min(100,self.engine.commanded_percent+6.25),.8))]
-        for text,action in ([] if self.human else actions):
+        for text,action in ([] if self.robot_hand_no_fb else actions):
             button=ttk.Button(row,text=text,command=lambda f=action:self.call(f)); button.pack(side='left',expand=True,fill='x',padx=2)
             self.manual_buttons.append((text,button))
-        ttk.Label(live,text='Follow the prompts and countdown. After stopping, release and remove the object.' if self.human else 'Stop cancels subsequent commands. Release aborts the trial and opens the hand.',wraplength=550).pack(anchor='w')
+        ttk.Label(live,text='Follow the prompts and countdown. After stopping, release and remove the object.' if self.robot_hand_no_fb else 'Stop cancels subsequent commands. Release aborts the trial and opens the hand.',wraplength=550).pack(anchor='w')
 
         trial=ttk.LabelFrame(self,text='Trial recording',padding=8); trial.pack(fill='x')
         row=ttk.Frame(trial); row.pack(fill='x')
@@ -147,7 +152,7 @@ class AcquisitionTab(ttk.Frame):
         self.start_button=ttk.Button(row,text='Start acquisition',command=lambda:self.call(self.start_trial)); self.start_button.pack(side='left')
         ttk.Button(row,text='Stop / keep data',command=lambda:self.engine.abort('Stopped by user')).pack(side='left',padx=8)
         self.progress=ttk.Progressbar(row,mode='determinate'); self.progress.pack(side='left',fill='x',expand=True,padx=8)
-        ttk.Label(trial,textvariable=self.phase_text,font=('TkDefaultFont',15 if self.human else 11,'bold'),wraplength=1250).pack(fill='x',pady=(6,0))
+        ttk.Label(trial,textvariable=self.phase_text,font=('TkDefaultFont',15 if self.robot_hand_no_fb else 11,'bold'),wraplength=1250).pack(fill='x',pady=(6,0))
 
     def refresh_ports(self):
         try:
@@ -193,7 +198,7 @@ class AcquisitionTab(ttk.Frame):
 
     def apply_stage(self):
         self.editable(); kind=next(k for k,v in KIND_LABELS.items() if v==self.stage_kind.get())
-        stage=Stage(self.stage_name.get(),kind,0 if self.human else round(self.target.get(),3),round(self.duration.get(),3),round(self.hold.get(),3))
+        stage=Stage(self.stage_name.get(),kind,0 if self.robot_hand_no_fb else round(self.target.get(),3),round(self.duration.get(),3),round(self.hold.get(),3))
         if kind in ('prepare','release'):
             stage.target=0
         candidate=self.plan.copy(); candidate[self.selected]=stage; validate_plan(candidate)
@@ -214,7 +219,7 @@ class AcquisitionTab(ttk.Frame):
         self.plan=candidate; self.refresh_plan()
 
     def reset_plan(self):
-        self.editable(); self.plan=default_human_plan() if self.human else default_plan(); self.selected=0; self.refresh_plan()
+        self.editable(); self.plan=default_robot_hand_no_fb_plan() if self.robot_hand_no_fb else default_plan(); self.selected=0; self.refresh_plan()
 
     def save_plan(self):
         path=filedialog.asksaveasfilename(parent=self,title='Save motion plan',defaultextension='.json',filetypes=[('JSON','*.json')])
@@ -225,7 +230,7 @@ class AcquisitionTab(ttk.Frame):
         self.editable(); path=filedialog.askopenfilename(parent=self,title='Load motion plan',filetypes=[('JSON','*.json')])
         if path:
             data=json.loads(Path(path).read_text(encoding='utf-8'))
-            if data.get('acquisition_mode','robot')!=self.mode:
+            if saved_acquisition_mode(data)!=self.mode:
                 raise ValueError('Plan mode mismatch. Load it in the robot acquisition or Acquisition (no feedback) tab as appropriate.')
             plan=validate_plan([Stage(**s) for s in data['stages']]); self.plan=plan; self.selected=0; self.refresh_plan()
 
@@ -237,10 +242,10 @@ class AcquisitionTab(ttk.Frame):
     def start_trial(self):
         self.editable(); validate_plan(self.plan)
         folder=self.engine.start_trial(self.output.get(),self.session.get(),self.plan,self.installation.get(),mode=self.mode)
-        self.phase_text.set('Recording started. Follow the stage prompts.' if self.human else 'Recording started. Opening the hand for preparation.'); return folder
+        self.phase_text.set('Recording started. Follow the stage prompts.' if self.robot_hand_no_fb else 'Recording started. Opening the hand for preparation.'); return folder
 
     def release(self):
-        if self.engine.active and self.engine.acquisition_mode=='human':
+        if self.engine.active and self.engine.acquisition_mode=='robot_hand_no_fb':
             raise RuntimeError('Acquisition (no feedback) is running. Stop recording in that tab and release the object yourself.')
         if not self.engine.hand_ready:
             raise RuntimeError('The hand is disconnected; a release command cannot be sent.')
@@ -268,9 +273,9 @@ class AcquisitionTab(ttk.Frame):
             widget.configure(state='disabled' if hand_live or self.engine.active else 'normal')
         idle=not self.engine.active and not self.engine.hand_busy and not self.engine.prompt_busy and not self.release_pending
         fresh=now_ns()-self.engine.last_sensor_ns<750_000_000
-        self.start_button.configure(state='normal' if idle and self.engine.sensor_ready and fresh and (self.human or self.engine.hand_ready) else 'disabled')
+        self.start_button.configure(state='normal' if idle and self.engine.sensor_ready and fresh and (self.robot_hand_no_fb or self.engine.hand_ready) else 'disabled')
         for text,button in self.manual_buttons:
-            blocked=self.engine.active and self.engine.acquisition_mode=='human'
+            blocked=self.engine.active and self.engine.acquisition_mode=='robot_hand_no_fb'
             button.configure(state='normal' if self.engine.hand_ready and not blocked and (idle or text=='Release') else 'disabled')
         latest=self.engine.latest
         if latest is not None and time.monotonic()-self.last_draw>.12:
@@ -301,7 +306,7 @@ class AcquisitionTab(ttk.Frame):
                     stage=plan[index]
                     duration=stage.hold if phase['kind']=='hold' and stage.kind!='hold' else stage.duration
                     left=max(0,duration*scale-(now_ns()-phase['host_ns'])/1e9)
-                    cue=HUMAN_CUES.get(phase['kind'],'') if self.human else ('Place the object and move your hand away.' if phase['kind']=='place' else '')
+                    cue=ROBOT_HAND_NO_FB_CUES.get(phase['kind'],'') if self.robot_hand_no_fb else ('Place the object and move your hand away.' if phase['kind']=='place' else '')
                     self.phase_text.set(f"Stage {index+1}/{len(plan)}: {phase['name']} · {left:.1f} s remaining.\n{cue}")
 
 
@@ -339,7 +344,7 @@ class ReviewTab(ttk.Frame):
                 try:
                     data=json.loads(path.read_text(encoding='utf-8')); key=str(path.parent)
                     self.trials[key]=data
-                    prefix=('[Simulated] ' if data.get('synthetic') else '')+('[No feedback] ' if data.get('acquisition_mode')=='human' else '[Robot] ')
+                    prefix=('[Simulated] ' if data.get('synthetic') else '')+('[No feedback] ' if saved_acquisition_mode(data)=='robot_hand_no_fb' else '[Robot] ')
                     self.tree.insert('','end',iid=key,values=(prefix+data['trial_id'],data.get('object_id') or 'Unlabeled',data.get('review_status','pending')))
                 except (OSError,ValueError,KeyError):
                     continue
@@ -361,7 +366,7 @@ class ReviewTab(ttk.Frame):
             self.notes.set(data.get('notes',''))
             issues=data.get('quality',{}).get('issues',[])
             self.info.set(f"{data['session_id']} / {data['trial_id']} · {data['status']} · {data.get('frame_count',0)} frames\nQuality notes: "+('; '.join(issues) or 'No frame-ID or saturation issues detected; contact and repeatability still require review'))
-            if data.get('acquisition_mode')=='human':
+            if saved_acquisition_mode(data)=='robot_hand_no_fb':
                 self.info.set(self.info.get()+'\nAcquisition (no feedback): stage markers indicate prompt times, not observed motion or contact times.')
             self.recording=None
             if hasattr(self,'preview_canvas'):
@@ -373,7 +378,7 @@ class ReviewTab(ttk.Frame):
             source=self.current_folder/('delta.csv' if (self.current_folder/'delta.csv').exists() else 'raw.csv')
             self.recording=load_csv(source)
             self.recording.metadata['_stage_events']=data.get('stage_events',[])
-            self.recording.metadata['_acquisition_mode']=data.get('acquisition_mode','robot')
+            self.recording.metadata['_acquisition_mode']=saved_acquisition_mode(data)
             delta,_=self.recording.delta(0,min(40,len(self.recording.times)))
             indices=[i for i,_ in recommend_frames(delta,self.recording.times,6)]
             fig=make_contact_sheet(delta,indices,self.recording,PlotOptions(peak=global_peak(delta),show_time=True))
@@ -390,7 +395,7 @@ class ReviewTab(ttk.Frame):
         for event in self.recording.metadata.get('_stage_events',[]):
             if event.get('kind') in ('move','release','hold','place'):
                 index=self.app.nearest_time(event['time_s'])
-                prefix='Motion prompt: ' if self.recording.metadata.get('_acquisition_mode')=='human' else 'Motion command: '
+                prefix='Motion prompt: ' if self.recording.metadata.get('_acquisition_mode')=='robot_hand_no_fb' else 'Motion command: '
                 self.app.keys.setdefault(index,prefix+event['name'])
         self.app.checked=set(self.app.keys); self.app.refresh_keys(); self.app.refresh_timeline()
         self.app.tabs.select(self.app.paper_tab)
@@ -450,7 +455,7 @@ class ReviewTab(ttk.Frame):
         ttk.Button(dialog,text='Restore selected trial',command=restore).pack(pady=10)
 
 
-class Workbench(PaperViewer):
+class Workbench(PalmDataViewer):
     def __init__(self,engine=None):
         self.engine=engine or ExperimentEngine(); self.poll_job=None; self.shutdown_started=False
         super().__init__()
@@ -461,7 +466,7 @@ class Workbench(PaperViewer):
     def _build_ui(self,parent=None):
         self.tabs=ttk.Notebook(self); self.tabs.pack(fill='both',expand=True)
         self.acquisition=AcquisitionTab(self.tabs,self); self.tabs.add(self.acquisition,text='  Robot acquisition  ')
-        self.human_acquisition=AcquisitionTab(self.tabs,self,human=True); self.tabs.add(self.human_acquisition,text='  Acquisition (no feedback)  ')
+        self.robot_hand_no_fb_acquisition=AcquisitionTab(self.tabs,self,robot_hand_no_fb=True); self.tabs.add(self.robot_hand_no_fb_acquisition,text='  Acquisition (no feedback)  ')
         self.review=ReviewTab(self.tabs,self); self.tabs.add(self.review,text='  Trial review and annotation  ')
         self.paper_tab=ttk.Frame(self.tabs); self.tabs.add(self.paper_tab,text='  Figure viewer  ')
         super()._build_ui(self.paper_tab)
@@ -479,7 +484,7 @@ class Workbench(PaperViewer):
         self.poll_job=None
         if self.shutdown_started:
             return
-        acquisition=self.human_acquisition if self.engine.acquisition_mode=='human' else self.acquisition
+        acquisition=self.robot_hand_no_fb_acquisition if self.engine.acquisition_mode=='robot_hand_no_fb' else self.acquisition
         while True:
             try:
                 kind,payload=self.engine.events.get_nowait()
@@ -490,12 +495,12 @@ class Workbench(PaperViewer):
             elif kind in ('hand_ready','hand_closed'):
                 self.acquisition.hand_status.set(payload)
             elif kind=='phase':
-                cue=HUMAN_CUES.get(payload['kind'],'') if acquisition.human else ('Place the object and move your hand away before the countdown ends.' if payload['kind']=='place' else '')
+                cue=ROBOT_HAND_NO_FB_CUES.get(payload['kind'],'') if acquisition.robot_hand_no_fb else ('Place the object and move your hand away before the countdown ends.' if payload['kind']=='place' else '')
                 acquisition.phase_text.set(f"Stage {payload['index']+1}: {payload['name']}. {cue}")
-                if (acquisition.human and acquisition.sound.get()) or (not acquisition.human and payload['kind']=='place'):
+                if (acquisition.robot_hand_no_fb and acquisition.sound.get()) or (not acquisition.robot_hand_no_fb and payload['kind']=='place'):
                     self.bell()
             elif kind=='trial_finished':
-                finished_tab=self.human_acquisition if payload['metadata'].get('acquisition_mode')=='human' else self.acquisition
+                finished_tab=self.robot_hand_no_fb_acquisition if payload['metadata'].get('acquisition_mode')=='robot_hand_no_fb' else self.acquisition
                 finished_tab.phase_text.set('Trial saved. Select the object class and review its quality.')
                 finished_tab.progress['value']=100
                 self.review.refresh(payload['folder']); self.review.load_trial(payload['folder'])
@@ -504,7 +509,7 @@ class Workbench(PaperViewer):
             elif kind in ('error','aborted','trial_finalizing','reference','manual_done','motion_stopped'):
                 acquisition.phase_text.set(str(payload))
         self.acquisition.poll()
-        self.human_acquisition.poll()
+        self.robot_hand_no_fb_acquisition.poll()
         self.poll_job=self.after(100,self.poll_engine)
 
     def close(self,confirm=True):

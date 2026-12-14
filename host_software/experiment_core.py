@@ -66,7 +66,7 @@ def default_plan():
             Stage('Release','release',0,3),Stage('Record recovery','recover',0,3)]
 
 
-def default_human_plan():
+def default_robot_hand_no_fb_plan():
     return [Stage('Prepare: open palm','prepare',0,3),Stage('Unloaded baseline: keep still','baseline',0,1),
             Stage('Place object: keep palm open','place',0,4),Stage('Grasp and tighten','move',0,3,2),
             Stage('Release and remove object','release',0,3),Stage('Recovery: keep palm unloaded and still','recover',0,3)]
@@ -266,7 +266,7 @@ class SensorWorker(threading.Thread):
                 fid=0; start=time.perf_counter(); rng=np.random.default_rng(19)
                 while not self.stop_event.is_set():
                     level=self.engine.commanded_percent/100
-                    if self.engine.acquisition_mode=='human':
+                    if self.engine.acquisition_mode=='robot_hand_no_fb':
                         phase=self.engine.phase_history[-1] if self.engine.phase_history else {}
                         level=.75 if self.engine.active and phase.get('kind') in ('move','hold') else 0
                     physical=rng.normal(0,8,64)+12000*level*np.exp(-((np.arange(64)-24)/12)**2)
@@ -299,7 +299,7 @@ class MotionCancelled(Exception):
     pass
 
 
-class HumanPromptWorker(threading.Thread):
+class RobotHandNoFBPromptWorker(threading.Thread):
     """Sensor-only timed cues. Never calls, connects or commands the hand."""
     def __init__(self,engine,stages):
         super().__init__(daemon=True)
@@ -526,10 +526,10 @@ class ExperimentEngine:
             self.device_error('recording',str(exc))
 
     def start_trial(self,root,session_id,stages,installation='palm-v1',mode='robot'):
-        if mode not in ('robot','human'):
+        if mode not in ('robot','robot_hand_no_fb'):
             raise ValueError('Unknown acquisition mode.')
         stages=validate_plan([Stage(**asdict(s)) for s in stages])
-        if mode=='human':
+        if mode=='robot_hand_no_fb':
             for stage in stages:
                 stage.target=0
         with self.lock:
@@ -553,17 +553,17 @@ class ExperimentEngine:
                       'host_start_ns':self.start_ns,'synthetic':self.sensor_config.simulate,'sensor':asdict(self.sensor_config),
                       'bad_packets_at_start':self.bad_packets,
                       'acquisition_mode':mode,
-                      'hand':None if mode=='human' else {'port':self.hand.port,'baud':921600,'speed':80,'torque_limit':400,'feedback':'initial_position_only'},
+                      'hand':None if mode=='robot_hand_no_fb' else {'port':self.hand.port,'baud':921600,'speed':80,'torque_limit':400,'feedback':'initial_position_only'},
                       'plan':plan,'plan_sha256':hashlib.sha256(json.dumps(plan,sort_keys=True).encode()).hexdigest(),
                       'installation_version':installation,'simulation_time_scale':self.simulation_time_scale if self.sensor_config.simulate else 1,
-                      'stage_semantics':('operator prompt times; not observed actions or contact detection' if mode=='human' else 'commanded phases; not contact detection'),
+                      'stage_semantics':('operator prompt times; not observed actions or contact detection' if mode=='robot_hand_no_fb' else 'commanded phases; not contact detection'),
                       'timing':'host receipt/prompt or command times; no hardware sync'}
             writer=TrialWriter(folder,metadata,self.trial_finished,lambda error:self.device_error('recording',error))
             self.writer=writer; self.writers.append(writer); writer.start()
             self.phase(-1,'Start recording','recording',0)
             try:
-                if mode=='human':
-                    self.prompt_worker=HumanPromptWorker(self,stages); self.prompt_worker.start()
+                if mode=='robot_hand_no_fb':
+                    self.prompt_worker=RobotHandNoFBPromptWorker(self,stages); self.prompt_worker.start()
                 else:
                     self.hand.submit('plan',stages)
             except Exception:
@@ -595,15 +595,15 @@ class ExperimentEngine:
             if writer is not None:
                 writer.meta['bad_packets_during_trial']=max(0,self.bad_packets-writer.meta['bad_packets_at_start'])
         if writer is not None:
-            human=writer.meta.get('acquisition_mode')=='human'
-            writer.finish('prompt_completed' if human else 'command_completed',
-                          'Prompt sequence completed; actual actions require review' if human else 'Command sequence completed; this does not confirm a secure grasp')
+            robot_hand_no_fb=writer.meta.get('acquisition_mode')=='robot_hand_no_fb'
+            writer.finish('prompt_completed' if robot_hand_no_fb else 'command_completed',
+                          'Prompt sequence completed; actual actions require review' if robot_hand_no_fb else 'Command sequence completed; this does not confirm a secure grasp')
         self.notify('trial_finalizing','Acquisition complete; preparing ΔV and the quality summary')
 
     def abort(self,reason='Stopped by user'):
         if self.prompt_worker is not None:
             self.prompt_worker.cancel.set()
-        if self.hand is not None and not (self.active and self.acquisition_mode=='human'):
+        if self.hand is not None and not (self.active and self.acquisition_mode=='robot_hand_no_fb'):
             self.hand.cancel.set()
         with self.lock:
             writer=self.writer; self.writer=None
